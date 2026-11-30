@@ -181,7 +181,8 @@ impl Query {
         // The result is consumed before this call returns, so DISCARD can be
         // pipelined with RUN even when other streams share the connection.
         let result = Self::try_execute(request, 4096, FollowUp::Discard, connection).await?;
-        Ok(result.finish(connection).await?)
+        // The server has the query: only its refusal says that nothing was done.
+        result.finish(connection).await.map_err(retry_if_refused)
     }
 
     /// Sends RUN and, if a follow-up is given, pipelines it in the same flush.
@@ -205,8 +206,15 @@ impl Query {
         let response = match follow_up {
             Some(follow_up) => {
                 let version = connection.version();
-                let requests = [request.into_bytes(version)?, follow_up.into_bytes(version)?];
-                connection.send_pipelined(requests).await?;
+                let requests = [
+                    request.into_bytes(version).map_err(Retry::no)?,
+                    follow_up.into_bytes(version).map_err(Retry::no)?,
+                ];
+                // A request that was cut off may have reached the server.
+                connection
+                    .send_pipelined(requests)
+                    .await
+                    .map_err(Retry::no)?;
                 connection.recv().await
             }
             None => connection.send_recv(request).await,
@@ -280,16 +288,15 @@ enum FollowUp {
 }
 
 fn wrap_error<T>(resp: impl IntoError, req: &'static str) -> QueryResult<T> {
-    let error = resp.into_error(req);
-    let can_retry = match &error {
-        Error::Neo4j(e) => e.can_retry(),
-        _ => false,
-    };
+    Err(retry_if_refused(resp.into_error(req)))
+}
 
-    if can_retry {
-        Err(Retry::yes(error))
-    } else {
-        Err(Retry::no(error))
+/// Retries what the server refused and says may be retried. Anything else may have
+/// reached the server and been executed.
+fn retry_if_refused(error: Error) -> Retry<Error> {
+    match &error {
+        Error::Neo4j(e) if e.can_retry() => Retry::yes(error),
+        _ => Retry::no(error),
     }
 }
 
