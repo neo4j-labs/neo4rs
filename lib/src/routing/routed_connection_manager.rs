@@ -86,7 +86,16 @@ impl RoutedConnectionManager {
                         error!(
                             "Failed to get connection from pool for server {selected_server:?}: {e}"
                         );
-                        self.connection_registry.mark_unavailable(&selected_server);
+                        // A pool whose connections are all in use is not an unavailable server.
+                        let saturated = matches!(
+                            e,
+                            deadpool::managed::PoolError::Timeout(
+                                deadpool::managed::TimeoutType::Wait
+                            )
+                        );
+                        if !saturated {
+                            self.connection_registry.mark_unavailable(&selected_server);
+                        }
                         servers.retain(|s| !s.has_same_address(&selected_server));
                         continue; // Try selecting another server
                     }

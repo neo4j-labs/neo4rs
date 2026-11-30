@@ -13,7 +13,7 @@ use crate::{BoltMap, BoltType};
 use crate::{
     Operation, RunResult,
     config::Database,
-    errors::Result,
+    errors::{Error, Result},
     pool::{ConnectionManager, DiscardOnAbandon, ManagedConnection},
     query::Query,
     stream::RowStream,
@@ -47,8 +47,7 @@ impl TransactionConfig {
     fn tx_timeout_millis(timeout: Duration) -> Result<i64> {
         let millis = timeout.as_millis();
         let millis = millis + u128::from(timeout.subsec_nanos() % 1_000_000 != 0);
-        i64::try_from(millis)
-            .map_err(|error| crate::errors::Error::IntegerOverflow("tx_timeout", error))
+        i64::try_from(millis).map_err(|error| Error::IntegerOverflow("tx_timeout", error))
     }
 
     #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
@@ -102,7 +101,10 @@ impl Txn {
         // its answer is never received. A refusal opened none, and its connection is
         // reset when it is next used.
         let mut connection = DiscardOnAbandon::new(connection);
-        match connection.send_recv(begin).await? {
+        let begun = tokio::time::timeout(connection.control_timeout(), connection.send_recv(begin))
+            .await
+            .map_err(|_| Error::ConnectionTimedOut)??;
+        match begun {
             BoltResponse::Success(_) => Ok(Txn {
                 db,
                 fetch_size,
@@ -138,7 +140,11 @@ impl Txn {
         }
         let begin = builder.build(connection.version());
         let mut connection = DiscardOnAbandon::new(connection);
-        match connection.send_recv_as(begin).await? {
+        let begun =
+            tokio::time::timeout(connection.control_timeout(), connection.send_recv_as(begin))
+                .await
+                .map_err(|_| Error::ConnectionTimedOut)??;
+        match begun {
             Summary::Success(response) => Ok(Txn {
                 db: response.metadata.db.or(db),
                 fetch_size,
@@ -147,7 +153,7 @@ impl Txn {
                 bookmark: None,
                 imp_user,
             }),
-            Summary::Ignored => Err(crate::errors::Error::Ignored("Failed to start transaction")),
+            Summary::Ignored => Err(Error::Ignored("Failed to start transaction")),
             Summary::Failure(failure) => {
                 connection.close_transaction();
                 Err(failure.into_error())

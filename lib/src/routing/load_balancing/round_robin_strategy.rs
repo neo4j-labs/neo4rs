@@ -211,6 +211,8 @@ mod tests {
             tls_config: ConnectionTLSConfig::None,
             imp_user: None,
             connection_timeout: std::time::Duration::from_secs(30),
+            response_timeout: None,
+            acquire_timeout: None,
             tcp_keepalive: Some(std::time::Duration::from_secs(60)),
             idle_timeout: None,
             max_lifetime: None,
