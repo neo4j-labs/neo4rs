@@ -158,9 +158,9 @@ impl Connection {
     async fn hello(&mut self, req: BoltRequest) -> Result<()> {
         match self.send_recv(req).await? {
             BoltResponse::Success(_msg) => Ok(()),
-            BoltResponse::Failure(msg) => {
-                Err(Error::AuthenticationError(msg.get("message").unwrap()))
-            }
+            BoltResponse::Failure(msg) => Err(Error::AuthenticationError(
+                msg.get("message").unwrap_or_default(),
+            )),
             msg => Err(msg.into_error("HELLO")),
         }
     }
