@@ -332,7 +332,7 @@ impl RetryableQuery<'_> {
     }
 
     async fn connect(&self) -> QueryResult<ManagedConnection> {
-        // an error when retrieving a connection is considered permanent
+        // Nothing was sent yet, so whatever kept it from connecting is tried again.
         self.pool
             .get(
                 Some(self.operation),
@@ -341,7 +341,7 @@ impl RetryableQuery<'_> {
                 &self.bookmarks,
             )
             .await
-            .map_err(Retry::No)
+            .map_err(Retry::Connect)
     }
 }
 

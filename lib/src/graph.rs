@@ -21,13 +21,13 @@ use crate::{
     Operation,
     config::{Config, ConfigBuilder, Database, LiveConfig},
     errors::Result,
-    pool::{ConnectionPool, create_pool},
+    pool::{ConnectionPool, RETRY_FOR, create_pool},
     query::Query,
     stream::DetachedRowStream,
     txn::{TransactionConfig, Txn},
 };
 use backon::{ExponentialBuilder, RetryableWithContext};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub(crate) enum ConnectionPoolManager {
@@ -272,7 +272,8 @@ impl Graph {
     /// This operation retires the query on certain failures.
     /// All errors with the `Transient` error class as well as a few other error classes are considered retryable.
     /// This includes errors during a leader election or when the transaction resources on the server (memory, handles, ...) are exhausted.
-    /// Retries happen with an exponential backoff until a retry delay exceeds 60s, at which point the query fails with the last error as it would without any retry.
+    /// So is any failure to get a connection, because nothing was sent yet.
+    /// Retries happen with an exponential backoff for up to 60s, after which the query fails with the last error as it would without any retry.
     ///
     /// Use [`Graph::run`] for cases where you just want a write operation
     ///
@@ -294,7 +295,8 @@ impl Graph {
     /// This operation retires the query on certain failures.
     /// All errors with the `Transient` error class as well as a few other error classes are considered retryable.
     /// This includes errors during a leader election or when the transaction resources on the server (memory, handles, ...) are exhausted.
-    /// Retries happen with an exponential backoff until a retry delay exceeds 60s, at which point the query fails with the last error as it would without any retry.
+    /// So is any failure to get a connection, because nothing was sent yet.
+    /// Retries happen with an exponential backoff for up to 60s, after which the query fails with the last error as it would without any retry.
     ///
     /// Use [`Graph::run`] for cases where you just want a write operation
     ///
@@ -345,11 +347,12 @@ impl Graph {
             bookmarks,
         );
 
+        let started = Instant::now();
         let (query, result) = RetryableQuery::retry_run
             .retry(self.pool.backoff())
             .sleep(tokio::time::sleep)
             .context(query)
-            .when(|e| matches!(e, Retry::Yes(_)))
+            .when(|e| e.is_retried(started.elapsed() >= RETRY_FOR))
             .notify(Self::log_retry)
             .await;
 
@@ -364,7 +367,8 @@ impl Graph {
     /// This operation retires the query on certain failures.
     /// All errors with the `Transient` error class as well as a few other error classes are considered retryable.
     /// This includes errors during a leader election or when the transaction resources on the server (memory, handles, ...) are exhausted.
-    /// Retries happen with an exponential backoff until a retry delay exceeds 60s, at which point the query fails with the last error as it would without any retry.
+    /// So is any failure to get a connection, because nothing was sent yet.
+    /// Retries happen with an exponential backoff for up to 60s, after which the query fails with the last error as it would without any retry.
     pub async fn execute(&self, q: impl Into<Query>) -> Result<DetachedRowStream> {
         self.impl_execute_on(
             Operation::Write,
@@ -382,7 +386,8 @@ impl Graph {
     /// This operation retires the query on certain failures.
     /// All errors with the `Transient` error class as well as a few other error classes are considered retryable.
     /// This includes errors during a leader election or when the transaction resources on the server (memory, handles, ...) are exhausted.
-    /// Retries happen with an exponential backoff until a retry delay exceeds 60s, at which point the query fails with the last error as it would without any retry.
+    /// So is any failure to get a connection, because nothing was sent yet.
+    /// Retries happen with an exponential backoff for up to 60s, after which the query fails with the last error as it would without any retry.
     pub async fn execute_read(&self, q: impl Into<Query>) -> Result<DetachedRowStream> {
         self.impl_execute_on(
             Operation::Read,
@@ -400,7 +405,8 @@ impl Graph {
     /// This operation retires the query on certain failures.
     /// All errors with the `Transient` error class as well as a few other error classes are considered retryable.
     /// This includes errors during a leader election or when the transaction resources on the server (memory, handles, ...) are exhausted.
-    /// Retries happen with an exponential backoff until a retry delay exceeds 60s, at which point the query fails with the last error as it would without any retry.
+    /// So is any failure to get a connection, because nothing was sent yet.
+    /// Retries happen with an exponential backoff for up to 60s, after which the query fails with the last error as it would without any retry.
     #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
     pub async fn execute_on(
         &self,
@@ -460,11 +466,12 @@ impl Graph {
             bookmarks,
         );
 
+        let started = Instant::now();
         let (query, result) = RetryableQuery::retry_execute
             .retry(self.pool.backoff())
             .sleep(tokio::time::sleep)
             .context(query)
-            .when(|e| matches!(e, Retry::Yes(_)))
+            .when(|e| e.is_retried(started.elapsed() >= RETRY_FOR))
             .notify(Self::log_retry)
             .await;
 

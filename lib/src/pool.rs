@@ -100,6 +100,9 @@ impl ConnectionManager {
     }
 }
 
+/// How long a query is retried, from its first attempt on.
+pub(crate) const RETRY_FOR: Duration = Duration::from_secs(60);
+
 pub(crate) fn backoff() -> ExponentialBuilder {
     ExponentialBuilder::new()
         .with_jitter()
@@ -107,7 +110,7 @@ pub(crate) fn backoff() -> ExponentialBuilder {
         .without_max_times()
         .with_min_delay(Duration::from_millis(1))
         .with_max_delay(Duration::from_secs(10))
-        .with_total_delay(Some(Duration::from_secs(60)))
+        .with_total_delay(Some(RETRY_FOR))
 }
 
 impl Manager for ConnectionManager {
