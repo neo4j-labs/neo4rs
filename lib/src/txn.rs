@@ -92,22 +92,27 @@ impl Txn {
     pub(crate) async fn new(
         db: Option<Database>,
         fetch_size: usize,
-        mut connection: ManagedConnection,
+        connection: ManagedConnection,
         operation: Operation,
         imp_user: Option<ImpersonateUser>,
         config: TransactionConfig,
     ) -> Result<Self> {
         let begin = BoltRequest::begin(db.as_deref(), config.into_bolt_map()?);
+        // Guarded before BEGIN is sent: the server may open the transaction even if
+        // its answer is never received. A refusal opened none, and its connection is
+        // reset when it is next used.
+        let mut connection = DiscardOnAbandon::new(connection);
         match connection.send_recv(begin).await? {
-            BoltResponse::Success(_) => {
-                let connection = DiscardOnAbandon::new(connection);
-                Ok(Txn {
-                    db,
-                    fetch_size,
-                    connection,
-                    operation,
-                    imp_user,
-                })
+            BoltResponse::Success(_) => Ok(Txn {
+                db,
+                fetch_size,
+                connection,
+                operation,
+                imp_user,
+            }),
+            refused @ BoltResponse::Failure(_) => {
+                connection.close_transaction();
+                Err(refused.into_error("BEGIN"))
             }
             msg => Err(msg.into_error("BEGIN")),
         }
@@ -117,7 +122,7 @@ impl Txn {
     pub(crate) async fn new(
         db: Option<Database>,
         fetch_size: usize,
-        mut connection: ManagedConnection,
+        connection: ManagedConnection,
         operation: Operation,
         imp_user: Option<ImpersonateUser>,
         bookmarks: &[String],
@@ -132,20 +137,21 @@ impl Txn {
             builder = builder.with_tx_metadata(tx_metadata);
         }
         let begin = builder.build(connection.version());
+        let mut connection = DiscardOnAbandon::new(connection);
         match connection.send_recv_as(begin).await? {
-            Summary::Success(response) => {
-                let connection = DiscardOnAbandon::new(connection);
-                Ok(Txn {
-                    db: response.metadata.db.or(db),
-                    fetch_size,
-                    connection,
-                    operation,
-                    bookmark: None,
-                    imp_user,
-                })
-            }
+            Summary::Success(response) => Ok(Txn {
+                db: response.metadata.db.or(db),
+                fetch_size,
+                connection,
+                operation,
+                bookmark: None,
+                imp_user,
+            }),
             Summary::Ignored => Err(crate::errors::Error::Ignored("Failed to start transaction")),
-            Summary::Failure(failure) => Err(failure.into_error()),
+            Summary::Failure(failure) => {
+                connection.close_transaction();
+                Err(failure.into_error())
+            }
         }
     }
 
