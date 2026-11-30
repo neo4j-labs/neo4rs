@@ -34,7 +34,9 @@
 //! * `fetch_size` - number of rows to fetch in batches (default is 200)
 //! * `max_connections` - maximum size of the connection pool (default is 16)
 //! * `db` - the database to connect to (default is `neo4j`)
-//! * `connection_timeout` - timeout for connection and recv operations (default is 30s)
+//! * `connection_timeout` - timeout for connecting, login included (default is 30s)
+//! * `response_timeout` - timeout for each send and recv (default is the connection timeout)
+//! * `acquire_timeout` - how long to wait for a connection of the pool, and the limit of BEGIN and ROLLBACK (default is to wait for ever, and the connection timeout)
 //! * `tcp_keepalive` - OS-level TCP keepalive for dead connection detection (default is Some(60s))
 //! * `idle_timeout` - duration after which idle connections are discarded from the pool (default is None)
 //! * `max_lifetime` - maximum lifetime of a connection before it is discarded from the pool (default is None)
@@ -535,6 +537,8 @@ mod session;
 mod stream;
 #[cfg(feature = "unstable-result-summary")]
 pub mod summary;
+#[cfg(all(test, not(feature = "unstable-bolt-protocol-impl-v2")))]
+mod timeout_tests;
 mod txn;
 mod types;
 #[cfg(feature = "unstable-bolt-protocol-impl-v2")]

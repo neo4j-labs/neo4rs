@@ -13,7 +13,7 @@ use crate::{BoltMap, BoltType};
 use crate::{
     Operation, RunResult,
     config::Database,
-    errors::Result,
+    errors::{Error, Result},
     pool::{ConnectionManager, DiscardOnAbandon, ManagedConnection},
     query::Query,
     stream::RowStream,
@@ -47,8 +47,7 @@ impl TransactionConfig {
     fn tx_timeout_millis(timeout: Duration) -> Result<i64> {
         let millis = timeout.as_millis();
         let millis = millis + u128::from(timeout.subsec_nanos() % 1_000_000 != 0);
-        i64::try_from(millis)
-            .map_err(|error| crate::errors::Error::IntegerOverflow("tx_timeout", error))
+        i64::try_from(millis).map_err(|error| Error::IntegerOverflow("tx_timeout", error))
     }
 
     #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
@@ -98,7 +97,10 @@ impl Txn {
         config: TransactionConfig,
     ) -> Result<Self> {
         let begin = BoltRequest::begin(db.as_deref(), config.into_bolt_map()?);
-        match connection.send_recv(begin).await? {
+        let begun = tokio::time::timeout(connection.control_timeout(), connection.send_recv(begin))
+            .await
+            .map_err(|_| Error::ConnectionTimedOut)??;
+        match begun {
             BoltResponse::Success(_) => {
                 let connection = DiscardOnAbandon::new(connection);
                 Ok(Txn {
@@ -132,7 +134,11 @@ impl Txn {
             builder = builder.with_tx_metadata(tx_metadata);
         }
         let begin = builder.build(connection.version());
-        match connection.send_recv_as(begin).await? {
+        let begun =
+            tokio::time::timeout(connection.control_timeout(), connection.send_recv_as(begin))
+                .await
+                .map_err(|_| Error::ConnectionTimedOut)??;
+        match begun {
             Summary::Success(response) => {
                 let connection = DiscardOnAbandon::new(connection);
                 Ok(Txn {
@@ -144,7 +150,7 @@ impl Txn {
                     imp_user,
                 })
             }
-            Summary::Ignored => Err(crate::errors::Error::Ignored("Failed to start transaction")),
+            Summary::Ignored => Err(Error::Ignored("Failed to start transaction")),
             Summary::Failure(failure) => Err(failure.into_error()),
         }
     }
