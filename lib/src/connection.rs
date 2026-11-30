@@ -55,8 +55,10 @@ mod reuse_tests;
 pub struct Connection {
     version: Version,
     stream: BufStream<ConnectionStream>,
-    /// Timeout applied to recv operations to prevent hanging on broken connections.
+    /// Timeout applied to send and recv operations to prevent hanging on broken connections.
     recv_timeout: Duration,
+    /// Timeout for the messages that do no work on the server: BEGIN and ROLLBACK.
+    control_timeout: Duration,
     pending_responses: usize,
     io_in_progress: bool,
     #[allow(unused)]
@@ -66,10 +68,22 @@ pub struct Connection {
 
 impl Connection {
     pub(crate) async fn new(info: &ConnectionInfo) -> Result<Self> {
-        let mut connection = Self::prepare(&info.prepare).await?;
-        let hello = info.init.to_hello(connection.version);
-        connection.hello(hello).await?;
-        Ok(connection)
+        let connect = async {
+            let mut connection = Self::open(&info.prepare).await?;
+            let hello = info.init.to_hello(connection.version);
+            // Bounded by the timeout below, not by the one of a reply.
+            let recv_timeout = mem::replace(
+                &mut connection.recv_timeout,
+                info.prepare.connection_timeout,
+            );
+            connection.hello(hello).await?;
+            connection.recv_timeout = recv_timeout;
+            connection.control_timeout = info.prepare.control_timeout;
+            Ok(connection)
+        };
+        tokio::time::timeout(info.prepare.connection_timeout, connect)
+            .await
+            .map_err(|_| Error::ConnectionTimedOut)?
     }
 
     pub fn version(&self) -> Version {
@@ -86,22 +100,25 @@ impl Connection {
             #[cfg(not(windows))]
             let keepalive = keepalive.with_retries(3);
             sock_ref.set_tcp_keepalive(&keepalive)?;
+            // The keepalive probes an idle connection only. A request the host never
+            // acknowledged would be sent again for about 15 minutes.
+            #[cfg(target_os = "linux")]
+            if let Err(e) = sock_ref.set_tcp_user_timeout(Some(interval + Duration::from_secs(30)))
+            {
+                warn!("Failed to set TCP_USER_TIMEOUT: {e}");
+            }
         }
         Ok(())
     }
 
-    pub(crate) async fn prepare(opts: &PrepareOpts) -> Result<Self> {
-        let timeout_dur = opts.connection_timeout;
-        let connect_future = async {
-            match &opts.host {
-                Host::Domain(domain) => TcpStream::connect((&**domain, opts.port)).await,
-                Host::Ipv4(ip) => TcpStream::connect((*ip, opts.port)).await,
-                Host::Ipv6(ip) => TcpStream::connect((*ip, opts.port)).await,
-            }
-        };
-        let stream = tokio::time::timeout(timeout_dur, connect_future)
-            .await
-            .map_err(|_| Error::ConnectionTimedOut)??;
+    /// Connects, sets up TLS and negotiates the Bolt version.
+    async fn open(opts: &PrepareOpts) -> Result<Self> {
+        let timeout_dur = opts.response_timeout;
+        let stream = match &opts.host {
+            Host::Domain(domain) => TcpStream::connect((&**domain, opts.port)).await,
+            Host::Ipv4(ip) => TcpStream::connect((*ip, opts.port)).await,
+            Host::Ipv6(ip) => TcpStream::connect((*ip, opts.port)).await,
+        }?;
 
         // Configure TCP keepalive on the raw socket
         Self::configure_tcp_keepalive(&stream, opts.tcp_keepalive)?;
@@ -140,6 +157,7 @@ impl Connection {
             version,
             stream: BufStream::new(stream.into()),
             recv_timeout,
+            control_timeout: recv_timeout,
             pending_responses: 0,
             io_in_progress: false,
             #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
@@ -215,6 +233,12 @@ impl Connection {
     }
 
     pub(crate) async fn rollback_transaction(&mut self) -> Result<()> {
+        tokio::time::timeout(self.control_timeout, self.send_rollback())
+            .await
+            .map_err(|_| Error::ConnectionTimedOut)?
+    }
+
+    async fn send_rollback(&mut self) -> Result<()> {
         #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
         {
             match self.send_recv(BoltRequest::rollback()).await? {
@@ -237,6 +261,10 @@ impl Connection {
     pub async fn send_recv(&mut self, message: BoltRequest) -> Result<BoltResponse> {
         self.send(message).await?;
         self.recv().await
+    }
+
+    pub(crate) fn control_timeout(&self) -> Duration {
+        self.control_timeout
     }
 
     #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
@@ -336,11 +364,18 @@ impl Connection {
             return Err(Error::IncompleteBoltExchange);
         }
         self.io_in_progress = true;
-        for bytes in messages {
-            self.pending_responses += 1;
-            self.write_message(&bytes).await?;
-        }
-        self.stream.flush().await?;
+        let timeout = self.recv_timeout;
+        let write = async {
+            for bytes in messages {
+                self.pending_responses += 1;
+                self.write_message(&bytes).await?;
+            }
+            self.stream.flush().await?;
+            Ok::<_, Error>(())
+        };
+        tokio::time::timeout(timeout, write)
+            .await
+            .map_err(|_| Error::ConnectionTimedOut)??;
         self.io_in_progress = false;
         Ok(())
     }
@@ -451,6 +486,9 @@ pub(crate) struct PrepareOpts {
     pub(crate) port: u16,
     pub(crate) encryption: Option<(TlsConnector, ServerName<'static>)>,
     pub(crate) connection_timeout: Duration,
+    pub(crate) response_timeout: Duration,
+    /// BEGIN and ROLLBACK. A server may make BEGIN wait while it changes its indexes.
+    pub(crate) control_timeout: Duration,
     pub(crate) tcp_keepalive: Option<Duration>,
 }
 
@@ -530,6 +568,7 @@ impl ConnectionInfo {
         password: &str,
         tls_config: &ConnectionTLSConfig,
         connection_timeout: Duration,
+        response_timeout: Duration,
         tcp_keepalive: Option<Duration>,
     ) -> Result<Self> {
         let mut url = NeoUrl::parse(uri)?;
@@ -585,6 +624,8 @@ impl ConnectionInfo {
             port: url.port(),
             encryption,
             connection_timeout,
+            response_timeout,
+            control_timeout: connection_timeout,
             tcp_keepalive,
         };
 
@@ -935,6 +976,21 @@ mod tests {
     async fn connect(port: u16) -> Connection {
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         Connection::create(stream, Version::V4_4, RECV_TIMEOUT)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn keepalive_sets_the_user_timeout_of_a_vanished_host() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        Connection::configure_tcp_keepalive(&stream, Some(Duration::from_secs(60))).unwrap();
+        let sock_ref = socket2::SockRef::from(&stream);
+        assert_eq!(
+            sock_ref.tcp_user_timeout().unwrap(),
+            Some(Duration::from_secs(90))
+        );
     }
 
     enum ReadOutcome {
