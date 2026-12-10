@@ -523,6 +523,8 @@ mod connection;
 mod convert;
 mod errors;
 mod graph;
+#[cfg(all(test, not(feature = "unstable-bolt-protocol-impl-v2")))]
+mod login_tests;
 mod messages;
 #[cfg(feature = "unstable-serde-packstream-format")]
 mod packstream;
