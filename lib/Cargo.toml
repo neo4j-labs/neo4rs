@@ -18,6 +18,13 @@ rust-version = "1.63"
 
 [features]
 json = ["serde_json"]
+# TLS crypto backend. `ring` stays the default so existing users are
+# unaffected; disable it (default-features = false) when the application
+# installs its own rustls CryptoProvider as the process default (for
+# example an OpenSSL- or aws-lc-backed one) — the TLS client is built with
+# ClientConfig::builder(), which uses the process-default provider.
+ring = ["tokio-rustls/ring"]
+default = ["ring"]
 
 [dependencies]
 async-trait = "0.1.0"
@@ -52,7 +59,7 @@ features = ["managed"]
 [dependencies.tokio-rustls]
 version = "0.26.0"
 default-features = false
-features = ["tls12", "ring"]
+features = ["tls12"]
 
 [dev-dependencies]
 pretty_env_logger = "0.4.0"
