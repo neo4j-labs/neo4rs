@@ -72,6 +72,7 @@ impl<M: Manager> Drop for DiscardOnAbandon<M> {
 pub struct ConnectionManager {
     info: ConnectionInfo,
     backoff: ExponentialBuilder,
+    max_lifetime: Option<Duration>,
 }
 
 impl ConnectionManager {
@@ -81,6 +82,7 @@ impl ConnectionManager {
         password: &str,
         tls_config: &ConnectionTLSConfig,
         connection_timeout: Duration,
+        response_timeout: Duration,
         tcp_keepalive: Option<Duration>,
     ) -> Result<Self> {
         let info = ConnectionInfo::new(
@@ -89,10 +91,25 @@ impl ConnectionManager {
             password,
             tls_config,
             connection_timeout,
+            response_timeout,
             tcp_keepalive,
         )?;
         let backoff = backoff();
-        Ok(ConnectionManager { info, backoff })
+        Ok(ConnectionManager {
+            info,
+            backoff,
+            max_lifetime: None,
+        })
+    }
+
+    pub(crate) fn with_control_timeout(mut self, timeout: Duration) -> Self {
+        self.info.prepare.control_timeout = timeout;
+        self
+    }
+
+    pub(crate) fn with_max_lifetime(mut self, max_lifetime: Option<Duration>) -> Self {
+        self.max_lifetime = max_lifetime;
+        self
     }
 
     pub fn backoff(&self) -> ExponentialBuilder {
@@ -122,8 +139,16 @@ impl Manager for ConnectionManager {
         Connection::new(&self.info).await
     }
 
-    async fn recycle(&self, obj: &mut Self::Type, _: &Metrics) -> RecycleResult<Self::Error> {
+    async fn recycle(&self, obj: &mut Self::Type, metrics: &Metrics) -> RecycleResult<Self::Error> {
         trace!("recycling connection");
+        if self
+            .max_lifetime
+            .is_some_and(|lifetime| metrics.age() >= lifetime)
+        {
+            return Err(deadpool::managed::RecycleError::message(
+                "Connection is past its maximum lifetime",
+            ));
+        }
         // A stream dropped before it was consumed leaves its pipelined PULL in flight.
         // Its responses are drained here, so the connection can be reset and reused.
         // A connection with an interrupted read fails the drain and is discarded.
@@ -148,8 +173,11 @@ pub fn create_pool(config: &Config) -> Result<ConnectionPool> {
         &config.password,
         &config.tls_config,
         config.connection_timeout,
+        config.response_timeout.unwrap_or(config.connection_timeout),
         config.tcp_keepalive,
-    )?;
+    )?
+    .with_max_lifetime(config.max_lifetime)
+    .with_control_timeout(config.acquire_timeout.unwrap_or(config.connection_timeout));
     // Log the parsed host and port, not the URI: a URI can carry credentials.
     info!(
         "creating connection pool for node {}:{} with max size {}",
@@ -165,11 +193,9 @@ pub fn create_pool(config: &Config) -> Result<ConnectionPool> {
             .runtime(deadpool::Runtime::Tokio1);
     }
 
-    // Wire max_lifetime as the wait timeout — puts an upper bound on how long
-    // a caller will wait for a connection from the pool.
-    if let Some(max_lifetime) = config.max_lifetime {
+    if let Some(acquire_timeout) = config.acquire_timeout {
         builder = builder
-            .wait_timeout(Some(max_lifetime))
+            .wait_timeout(Some(acquire_timeout))
             .runtime(deadpool::Runtime::Tokio1);
     }
 

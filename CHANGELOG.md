@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) a
 
 ### Added
 
+- `ConfigBuilder::response_timeout` bounds each send and read of an established connection, separately from connecting. It defaults to `connection_timeout`.
+- `ConfigBuilder::acquire_timeout` bounds each wait for a connection when every connection of the pool is in use. `Graph::run` and `Graph::execute` retry a wait that runs out like any failure to connect.
 - Expose `tx_metadata` and a `Duration`-based `tx_timeout` when starting explicit transactions
   with `TransactionConfig`. Configured transaction methods are available on `Graph` and `Session`;
   existing methods retain their default behavior [#304](https://github.com/neo4j-labs/neo4rs/issues/304).
@@ -16,10 +18,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) a
 ### Changed
 
 - `Graph::execute` pipelines the first `PULL` with `RUN`, and `Graph::run`/`Txn::run` pipeline `DISCARD` with `RUN`, in a single network flush. A query on a pooled connection now costs one round-trip less. As a result, `Graph::execute` runs the query on the server right away, even if the returned stream is never consumed; before, the query only ran on the first `next()` [#112](https://github.com/neo4j-labs/neo4rs/issues/112). `Txn::execute` is unchanged and still runs the query on the first `next()`, because several streams can share the connection of a transaction. A stream that is dropped before it is consumed no longer costs a new connection: the pool drains the pending responses, then resets the connection and reuses it [#293](https://github.com/neo4j-labs/neo4rs/issues/293).
-- With `unstable-bolt-protocol-impl-v2` (including `unstable-v1`), `connection_timeout` now also limits each response-message read, matching the default protocol implementation. The default is 30 seconds; operations that previously waited indefinitely can now return `ConnectionTimedOut`. Increase `ConfigBuilder::connection_timeout` for long-running operations. Connections with interrupted reads are discarded rather than returned to the pool.
+- With `unstable-bolt-protocol-impl-v2` (including `unstable-v1`), `response_timeout` (by default `connection_timeout`) now also limits each response-message read, matching the default protocol implementation. The default is 30 seconds; operations that previously waited indefinitely can now return `ConnectionTimedOut`. Increase `ConfigBuilder::response_timeout` for long-running operations. Connections with interrupted reads are discarded rather than returned to the pool.
+- The pool discards a connection that has reached `max_lifetime` when it next checks the connection out. Before, it limited the wait for a connection of a full pool instead, and replaced no connection; set `acquire_timeout` for that wait.
 
 ### Fixed
 
+- Sending a request on an established connection is bounded by `response_timeout`, so a server that stops reading no longer blocks the caller indefinitely.
+- `BEGIN` and `ROLLBACK` are bounded by `acquire_timeout` (by default `connection_timeout`), also when the server is frozen.
+- On Linux, with TCP keepalive on (the default), data that a vanished host never acknowledges closes the connection 30 seconds after the keepalive time, as the keepalive does for an idle connection.
 - Dropping an explicit transaction without committing or rolling it back now discards its connection, allowing Neo4j to roll back the transaction and release its locks promptly.
 - An explicit rollback ignored by a failed transaction now sends `RESET` and only reports success after the server acknowledges the reset; connections are discarded if rollback recovery fails.
 - The connection pool logs the host and port of the server instead of the configured URI. A URI can carry credentials, which ended up in the log at `INFO` level.

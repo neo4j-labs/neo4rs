@@ -46,6 +46,7 @@ impl RoutingTableProvider for ClusterRoutingTableProvider {
                 &config.password,
                 &config.tls_config,
                 config.connection_timeout,
+                config.response_timeout.unwrap_or(config.connection_timeout),
                 config.tcp_keepalive,
             )?;
             let mut connection = pool.get().await?;
