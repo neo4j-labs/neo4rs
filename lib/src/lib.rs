@@ -517,6 +517,8 @@ mod auth;
 pub mod bolt;
 mod bookmarks;
 mod config;
+#[cfg(all(test, not(feature = "unstable-bolt-protocol-impl-v2")))]
+mod connect_retry_tests;
 mod connection;
 mod convert;
 mod errors;
