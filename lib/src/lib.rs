@@ -513,6 +513,8 @@ async fn main() {
 //!
 //!
 mod auth;
+#[cfg(all(test, not(feature = "unstable-bolt-protocol-impl-v2")))]
+mod begin_tests;
 #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
 pub mod bolt;
 mod bookmarks;
