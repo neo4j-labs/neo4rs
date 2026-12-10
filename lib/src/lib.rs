@@ -543,6 +543,8 @@ mod stream;
 pub mod summary;
 mod txn;
 mod types;
+#[cfg(all(test, not(feature = "unstable-bolt-protocol-impl-v2")))]
+mod unknown_outcome_tests;
 #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
 mod utils;
 mod version;
