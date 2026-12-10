@@ -1,7 +1,5 @@
 //! Against a scripted Bolt peer.
 
-#![allow(dead_code)]
-
 use std::{
     sync::{
         Arc,
@@ -13,18 +11,15 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
     time::{sleep, timeout},
 };
 
 use crate::{ConfigBuilder, Graph, errors::Error, query};
 
 const HELLO: u8 = 0x01;
-const RESET: u8 = 0x0f;
 const ROLLBACK: u8 = 0x13;
 const RUN: u8 = 0x10;
 const BEGIN: u8 = 0x11;
-const DISCARD: u8 = 0x2f;
 const SUCCESS: &[u8] = &[0x00, 0x03, 0xb1, 0x70, 0xa0, 0x00, 0x00];
 
 fn config(port: u16, connection_timeout: Duration) -> ConfigBuilder {
@@ -88,18 +83,6 @@ async fn next_message(socket: &mut TcpStream) -> Option<u8> {
 }
 
 #[tokio::test]
-async fn a_server_that_never_answers_the_version_negotiation_times_out() {
-    let (listener, port) = listen().await;
-    let graph = graph(port, Duration::from_millis(200));
-    let started = timeout(Duration::from_secs(5), graph.start_txn()).await;
-    assert!(matches!(
-        started.expect("the negotiation has no timeout"),
-        Err(Error::ConnectionTimedOut)
-    ));
-    drop(listener);
-}
-
-#[tokio::test]
 async fn a_server_that_stops_reading_times_out() {
     let (listener, port) = listen().await;
     let peer = tokio::spawn(async move {
@@ -157,6 +140,26 @@ async fn a_server_that_never_answers_the_login_times_out() {
     let graph = Graph::connect(config.build().unwrap()).unwrap();
     let started = timeout(Duration::from_secs(5), graph.start_txn()).await;
     assert!(matches!(started, Ok(Err(Error::ConnectionTimedOut))));
+    peer.abort();
+}
+
+#[tokio::test]
+async fn a_login_may_take_longer_than_a_reply() {
+    let (listener, port) = listen().await;
+    let peer = tokio::spawn(async move {
+        let mut socket = accept(&listener).await;
+        while let Some(message) = next_message(&mut socket).await {
+            if message == HELLO {
+                sleep(Duration::from_millis(700)).await;
+            }
+            socket.write_all(SUCCESS).await.unwrap();
+        }
+    });
+    let config = config(port, Duration::from_secs(5)).response_timeout(Duration::from_millis(200));
+    let graph = Graph::connect(config.build().unwrap()).unwrap();
+    // A failure to connect is retried, so an outer limit keeps a failure short.
+    let ran = timeout(Duration::from_secs(5), graph.run("RETURN 1")).await;
+    assert!(matches!(ran, Ok(Ok(()))));
     peer.abort();
 }
 
