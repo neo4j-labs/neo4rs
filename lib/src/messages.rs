@@ -139,6 +139,20 @@ impl BoltRequest {
         BoltRequest::Run(Run::new(query.into(), params, extra))
     }
 
+    /// RUN of `query`, encoded with `params` and `extra` lent to it and given back, so that a retry
+    /// sends them again without a copy.
+    pub(crate) fn run_bytes(
+        query: &str,
+        params: &mut BoltMap,
+        extra: &mut BoltMap,
+        version: Version,
+    ) -> Result<Bytes> {
+        let run = Run::new(query.into(), std::mem::take(params), std::mem::take(extra));
+        let bytes = run.to_bytes(version);
+        (*params, *extra) = run.into_maps();
+        bytes
+    }
+
     #[cfg_attr(
         feature = "unstable-bolt-protocol-impl-v2",
         deprecated(since = "0.9.0", note = "Use `crate::bolt::Pull` instead.")
