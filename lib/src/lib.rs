@@ -158,9 +158,10 @@
 //! batch of results, so the query runs on the server right away. The following
 //! batches are fetched when the [`DetachedRowStream`] is consumed with
 //! [`DetachedRowStream::next`].
-//! Within a transaction, [`Txn::execute`] returns a [`RowStream`] that only
-//! runs the query when it is consumed with [`RowStream::next`] for the first
-//! time, because several streams can share the connection of the transaction.
+//! Within a transaction, [`Txn::execute`] does the same, and also receives the
+//! first batch before it returns the stream, because several streams can share the
+//! connection of the transaction. The following batches are fetched when the
+//! [`RowStream`] is consumed with [`RowStream::next`].
 //! The various `run` functions are always executed eagerly and discard the
 //! results.
 //!

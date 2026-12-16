@@ -29,7 +29,7 @@ type BoxedSummary = ();
 /// An abstraction over a stream of rows, this is returned as a result of [`crate::Txn::execute`].
 ///
 /// A stream needs a running transaction to be consumed.
-#[must_use = "Results must be streamed through with `next` in order to execute the query"]
+#[must_use = "The query runs right away: read its results with `next`, or discard them with `finish`"]
 pub struct RowStream {
     qid: i64,
     fields: BoltList,
@@ -64,7 +64,7 @@ impl RowStream {
 ///
 /// A stream will contain a connection from the connection pool which will be released to the pool
 /// when the stream is dropped.
-#[must_use = "Results must be streamed through with `next` in order to execute the query"]
+#[must_use = "The query runs right away: read its results with `next`, or discard them with `finish`"]
 pub struct DetachedRowStream {
     stream: RowStream,
     connection: ManagedConnection,
@@ -141,7 +141,7 @@ impl RowStream {
     /// An error while decoding a single record leaves the state untouched, so the
     /// next call continues to receive the same batch and the connection stays in sync.
     #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
-    async fn receive(&mut self, connection: &mut ManagedConnection) -> Result<()> {
+    pub(crate) async fn receive(&mut self, connection: &mut ManagedConnection) -> Result<()> {
         loop {
             let response = connection
                 .recv_as::<Response<Vec<Bolt>, Streaming>>()
@@ -186,7 +186,7 @@ impl RowStream {
     /// An error while decoding a single record leaves the state untouched, so the
     /// next call continues to receive the same batch and the connection stays in sync.
     #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
-    async fn receive(&mut self, connection: &mut ManagedConnection) -> Result<()> {
+    pub(crate) async fn receive(&mut self, connection: &mut ManagedConnection) -> Result<()> {
         loop {
             match connection.recv().await? {
                 BoltResponse::Success(s) => {

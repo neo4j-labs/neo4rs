@@ -1,4 +1,4 @@
-use neo4rs::{query, ConfigBuilder, Graph};
+use neo4rs::{query, ConfigBuilder, Graph, Row};
 use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +18,8 @@ const SUCCESS_FIELDS: &[u8] = b"\xb1\x70\xa1\x86fields\x91\x83one";
 const SUCCESS_DONE: &[u8] = b"\xb1\x70\xa1\x84type\x81r";
 const SUCCESS_BOOKMARK: &[u8] = b"\xb1\x70\xa1\x88bookmark\x82bm";
 const SUCCESS_HAS_MORE: &[u8] = b"\xb1\x70\xa1\x88has_more\xc3";
+/// RUN's answer inside a transaction: the fields and the id of the query's result.
+const SUCCESS_FIELDS_QID_0: &[u8] = b"\xb1\x70\xa2\x86fields\x91\x83one\x83qid\x00";
 const RECORD_ONE: &[u8] = &[0xb1, 0x71, 0x91, 0x01];
 /// A RECORD whose single value is a structure with an unknown signature.
 const RECORD_UNDECODABLE: &[u8] = &[0xb1, 0x71, 0x91, 0xb0, 0x01];
@@ -68,15 +70,6 @@ async fn expect_pipelined(socket: &mut TcpStream, signature: u8, what: &str) {
         .await
         .unwrap_or_else(|_| panic!("{what} was not pipelined with the previous request"));
     assert_eq!(request[1], signature);
-}
-
-async fn expect_silence(socket: &mut TcpStream, what: &str) {
-    if tokio::time::timeout(Duration::from_millis(300), message(socket))
-        .await
-        .is_ok()
-    {
-        panic!("{what} must not be sent before the previous response");
-    }
 }
 
 async fn run_and_pull(socket: &mut TcpStream) {
@@ -135,6 +128,10 @@ async fn with_watchdog(test: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(30), test)
         .await
         .unwrap();
+}
+
+fn assert_one(row: Option<Row>) {
+    assert_eq!(row.unwrap().get::<i64>("one").unwrap(), 1);
 }
 
 async fn assert_one_row(graph: &Graph) {
@@ -234,17 +231,24 @@ async fn undecodable_record_can_be_drained_and_the_connection_reused() {
 }
 
 #[tokio::test]
-async fn transaction_execute_does_not_pipeline_pull() {
+async fn transaction_execute_pipelines_pull_and_pulls_later_batches_lazily() {
     with_watchdog(async {
         let (graph, server) = stub(|mut socket| async move {
             expect(&mut socket, BEGIN).await;
             send(&mut socket, SUCCESS_EMPTY).await;
+            run_and_pull(&mut socket).await;
+            send(&mut socket, SUCCESS_FIELDS_QID_0).await;
+            send(&mut socket, RECORD_ONE).await;
+            send(&mut socket, SUCCESS_HAS_MORE).await;
             expect(&mut socket, RUN).await;
-            // Other streams may share this connection inside a transaction,
-            // so PULL must wait for the RUN response.
-            expect_silence(&mut socket, "PULL").await;
+            expect_pipelined(&mut socket, DISCARD, "DISCARD").await;
             send(&mut socket, SUCCESS_FIELDS).await;
-            expect(&mut socket, PULL).await;
+            send(&mut socket, SUCCESS_DONE).await;
+            // The next batch is pulled only once the first one is consumed, after the other
+            // query of the transaction, so the PULL names this stream's result.
+            let pull = message(&mut socket).await;
+            assert_eq!(pull[1], PULL);
+            assert!(pull.windows(5).any(|w| w == b"\x83qid\x00"), "{pull:x?}");
             send(&mut socket, RECORD_ONE).await;
             send(&mut socket, SUCCESS_DONE).await;
             expect(&mut socket, COMMIT).await;
@@ -254,8 +258,9 @@ async fn transaction_execute_does_not_pipeline_pull() {
         let client = tokio::spawn(async move {
             let mut txn = graph.start_txn().await.unwrap();
             let mut stream = txn.execute(query("RETURN 1 AS one")).await.unwrap();
-            let row = stream.next(&mut txn).await.unwrap().unwrap();
-            assert_eq!(row.get::<i64>("one").unwrap(), 1);
+            assert_one(stream.next(&mut txn).await.unwrap());
+            txn.run(query("CREATE (n)")).await.unwrap();
+            assert_one(stream.next(&mut txn).await.unwrap());
             assert!(stream.next(&mut txn).await.unwrap().is_none());
             txn.commit().await.unwrap();
         });
@@ -263,6 +268,66 @@ async fn transaction_execute_does_not_pipeline_pull() {
         client.await.unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn transaction_streams_receive_their_first_batch_before_the_next_query() {
+    with_watchdog(async {
+        let (graph, server) = stub(|mut socket| async move {
+            expect(&mut socket, BEGIN).await;
+            send(&mut socket, SUCCESS_EMPTY).await;
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+            expect(&mut socket, COMMIT).await;
+            send(&mut socket, SUCCESS_BOOKMARK).await;
+        })
+        .await;
+        let client = tokio::spawn(async move {
+            let mut txn = graph.start_txn().await.unwrap();
+            let mut first = txn.execute(query("RETURN 1 AS one")).await.unwrap();
+            let mut second = txn.execute(query("RETURN 1 AS one")).await.unwrap();
+            assert_one(second.next(&mut txn).await.unwrap());
+            assert!(second.next(&mut txn).await.unwrap().is_none());
+            assert_one(first.next(&mut txn).await.unwrap());
+            assert!(first.next(&mut txn).await.unwrap().is_none());
+            txn.commit().await.unwrap();
+        });
+        server.await.unwrap();
+        client.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transaction_execute_returns_a_failed_query_and_the_transaction_rolls_back() {
+    // The query fails on RUN, and the pipelined PULL is ignored, or on its first PULL.
+    for (run_answer, pull_answer) in [(FAILURE_SYNTAX, IGNORED), (SUCCESS_FIELDS, FAILURE_SYNTAX)] {
+        with_watchdog(async {
+            let (graph, server) = stub(move |mut socket| async move {
+                expect(&mut socket, BEGIN).await;
+                send(&mut socket, SUCCESS_EMPTY).await;
+                run_and_pull(&mut socket).await;
+                send(&mut socket, run_answer).await;
+                send(&mut socket, pull_answer).await;
+                // After the failure the server ignores every request until it is reset.
+                expect(&mut socket, ROLLBACK).await;
+                send(&mut socket, IGNORED).await;
+                reset(&mut socket).await;
+            })
+            .await;
+            let client = tokio::spawn(async move {
+                let mut txn = graph.start_txn().await.unwrap();
+                let error = txn.execute(query("RETURN 1 AS one")).await.err().unwrap();
+                assert!(matches!(error, neo4rs::Error::Neo4j(_)), "{error:?}");
+                txn.rollback().await.unwrap();
+            });
+            server.await.unwrap();
+            client.await.unwrap();
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
