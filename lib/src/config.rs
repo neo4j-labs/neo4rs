@@ -9,6 +9,7 @@ const DEFAULT_FETCH_SIZE: usize = 200;
 const DEFAULT_MAX_CONNECTIONS: usize = 16;
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TCP_KEEPALIVE: Option<Duration> = Some(Duration::from_secs(60));
+pub(crate) const DEFAULT_LIVENESS_CHECK_TIMEOUT: Option<Duration> = Some(Duration::ZERO);
 
 /// Newtype for the name of the database.
 /// Stores the name as an `Arc<str>` to avoid cloning the name around.
@@ -145,6 +146,8 @@ pub struct Config {
     pub(crate) idle_timeout: Option<Duration>,
     /// Maximum lifetime of a connection in the pool before it is discarded.
     pub(crate) max_lifetime: Option<Duration>,
+    /// How long a clean connection may go unused before it is reset when taken from the pool.
+    pub(crate) liveness_check_timeout: Option<Duration>,
 }
 
 impl Config {
@@ -173,6 +176,7 @@ pub struct ConfigBuilder {
     tcp_keepalive: Option<Duration>,
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
+    liveness_check_timeout: Option<Duration>,
 }
 
 impl ConfigBuilder {
@@ -312,6 +316,30 @@ impl ConfigBuilder {
         self
     }
 
+    /// How long after a pooled connection last received an answer it is checked again
+    /// before it is handed out.
+    ///
+    /// A connection taken from the pool is reset or replaced first when the server may not
+    /// be ready for a new request: its last request failed or was ignored, it was returned
+    /// with replies still in flight, or it was returned while the server still held part of
+    /// a result. Replies still in flight are received before the reset, and a connection
+    /// whose replies cannot be received is replaced. A connection is also reset or replaced
+    /// when the last answer on it was received at least this long ago: the reset checks that
+    /// the connection is still live, and a connection that fails the check is replaced.
+    /// Other connections are handed out without this round trip. With `None`, a connection
+    /// is never reset just because it was unused.
+    ///
+    /// A connection handed out unchecked may have been closed by the server or the network
+    /// since its last answer. The next query on it then fails with a connection error, and
+    /// is not sent again on another connection.
+    ///
+    /// Defaults to `Some(Duration::ZERO)` if not set: every pooled connection is reset or
+    /// replaced before it is reused, as before.
+    pub fn liveness_check_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.liveness_check_timeout = timeout.into();
+        self
+    }
+
     pub fn build(self) -> Result<Config> {
         if let (Some(uri), Some(user), Some(password)) = (self.uri, self.user, self.password) {
             Ok(Config {
@@ -329,6 +357,7 @@ impl ConfigBuilder {
                 tcp_keepalive: self.tcp_keepalive,
                 idle_timeout: self.idle_timeout,
                 max_lifetime: self.max_lifetime,
+                liveness_check_timeout: self.liveness_check_timeout,
             })
         } else {
             Err(Error::InvalidConfig)
@@ -353,6 +382,7 @@ impl Default for ConfigBuilder {
             tcp_keepalive: DEFAULT_TCP_KEEPALIVE,
             idle_timeout: None,
             max_lifetime: None,
+            liveness_check_timeout: DEFAULT_LIVENESS_CHECK_TIMEOUT,
         }
     }
 }
@@ -428,6 +458,7 @@ mod tests {
         assert_eq!(config.tcp_keepalive, Some(Duration::from_secs(60)));
         assert_eq!(config.idle_timeout, None);
         assert_eq!(config.max_lifetime, None);
+        assert_eq!(config.liveness_check_timeout, Some(Duration::ZERO));
     }
 
     #[test]
@@ -440,12 +471,14 @@ mod tests {
             .tcp_keepalive(Some(Duration::from_secs(120)))
             .idle_timeout(Some(Duration::from_secs(300)))
             .max_lifetime(Some(Duration::from_secs(3600)))
+            .liveness_check_timeout(Duration::from_secs(10))
             .build()
             .unwrap();
         assert_eq!(config.connection_timeout, Duration::from_secs(10));
         assert_eq!(config.tcp_keepalive, Some(Duration::from_secs(120)));
         assert_eq!(config.idle_timeout, Some(Duration::from_secs(300)));
         assert_eq!(config.max_lifetime, Some(Duration::from_secs(3600)));
+        assert_eq!(config.liveness_check_timeout, Some(Duration::from_secs(10)));
     }
 
     #[test]

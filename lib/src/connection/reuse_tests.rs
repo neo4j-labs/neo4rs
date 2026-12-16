@@ -1,6 +1,8 @@
 #![allow(deprecated)]
 
 use super::*;
+use crate::pool::ConnectionManager;
+use deadpool::managed::{Manager, Metrics};
 use tokio::net::TcpListener;
 
 async fn connection() -> (Connection, TcpStream) {
@@ -347,4 +349,99 @@ async fn drain_pending_responses_rejects_an_interrupted_read() {
         Err(Error::IncompleteBoltExchange)
     ));
     assert!(!connection.is_reusable());
+}
+
+fn manager(liveness_check_timeout: Option<Duration>) -> ConnectionManager {
+    ConnectionManager::new(
+        "127.0.0.1:7687",
+        "neo4j",
+        "neo4j",
+        &ConnectionTLSConfig::None,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        None,
+    )
+    .unwrap()
+    .with_liveness_check_timeout(liveness_check_timeout)
+}
+
+/// Recycles the connection as the pool does when it is taken, answering a RESET with
+/// SUCCESS. Returns whether the connection was reset.
+async fn recycle(
+    manager: &ConnectionManager,
+    connection: &mut Connection,
+    peer: &mut TcpStream,
+) -> bool {
+    let metrics = Metrics::default();
+    let recycle = manager.recycle(connection, &metrics);
+    tokio::pin!(recycle);
+    tokio::select! {
+        biased;
+        result = &mut recycle => {
+            result.unwrap();
+            false
+        }
+        request = receive_request(peer) => {
+            assert_eq!(request, [0xb0, 0x0f]);
+            send_response(peer, &[0xb1, SUCCESS_SIGNATURE, 0xa0]).await;
+            recycle.await.unwrap();
+            true
+        }
+    }
+}
+
+#[tokio::test]
+async fn recycle_resets_a_clean_connection_only_after_the_liveness_check_timeout() {
+    // A long timeout for the recent case, so a slow runner cannot make it expire.
+    let (long, short) = (Duration::from_secs(3600), Duration::from_secs(1));
+    let unused = Duration::from_secs(2);
+    for (liveness_check_timeout, idle, reset) in [
+        (Some(Duration::ZERO), Duration::ZERO, true),
+        (Some(long), Duration::ZERO, false),
+        (Some(short), unused, true),
+        (None, unused, false),
+    ] {
+        let (mut connection, mut peer) = connection().await;
+        connection.last_response -= idle;
+        let manager = manager(liveness_check_timeout);
+        assert_eq!(
+            recycle(&manager, &mut connection, &mut peer).await,
+            reset,
+            "liveness check timeout {liveness_check_timeout:?}, idle for {idle:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recycle_resets_a_connection_after_a_failed_or_ignored_request_once() {
+    for signature in [FAILURE_SIGNATURE, IGNORED_SIGNATURE] {
+        let (mut connection, mut peer) = connection().await;
+        let manager = manager(None);
+        connection.send(BoltRequest::reset()).await.unwrap();
+        receive_request(&mut peer).await;
+        connection
+            .complete_response(&[0xb1, signature, 0xa0])
+            .unwrap();
+        assert!(recycle(&manager, &mut connection, &mut peer).await);
+        // The server is ready again after the reset.
+        assert!(!recycle(&manager, &mut connection, &mut peer).await);
+    }
+}
+
+#[tokio::test]
+async fn recycle_resets_a_connection_whose_responses_it_drained() {
+    let (mut connection, mut peer) = connection().await;
+    let manager = manager(None);
+    connection.send(BoltRequest::reset()).await.unwrap();
+    receive_request(&mut peer).await;
+    send_response(&mut peer, &[0xb1, SUCCESS_SIGNATURE, 0xa0]).await;
+    assert!(recycle(&manager, &mut connection, &mut peer).await);
+}
+
+#[tokio::test]
+async fn recycle_resets_a_connection_marked_for_reset() {
+    let (mut connection, mut peer) = connection().await;
+    let manager = manager(None);
+    connection.mark_for_reset();
+    assert!(recycle(&manager, &mut connection, &mut peer).await);
 }
