@@ -167,11 +167,14 @@ impl Query {
         connection: &mut ManagedConnection,
     ) -> Result<RowStream> {
         let run = BoltRequest::run(&self.query, self.params, self.extra);
-        // Other streams of the same transaction share this connection, so a PULL
-        // must not be left in flight: the stream requests its records lazily.
-        Self::try_execute(run, fetch_size, FollowUp::None, connection)
+        // Other streams of the same transaction share this connection, so the first
+        // batch, pipelined with RUN, is received before the stream is returned: no
+        // response is left in flight. The stream pulls the batches after it lazily.
+        let mut stream = Self::try_execute(run, fetch_size, FollowUp::Pull, connection)
             .await
-            .map_err(Retry::into_inner)
+            .map_err(Retry::into_inner)?;
+        stream.receive(connection).await?;
+        Ok(stream)
     }
 
     async fn try_run(
@@ -185,7 +188,7 @@ impl Query {
         result.finish(connection).await.map_err(retry_if_refused)
     }
 
-    /// Sends RUN and, if a follow-up is given, pipelines it in the same flush.
+    /// Sends RUN and pipelines the follow-up in the same flush.
     ///
     /// Pipelining saves one network round-trip, but leaves the response to the
     /// follow-up in flight: the returned stream must be the only user of the
@@ -198,30 +201,22 @@ impl Query {
         connection: &mut ManagedConnection,
     ) -> QueryResult<RowStream> {
         let (follow_up, state) = match follow_up {
-            FollowUp::None => (None, State::Ready),
-            FollowUp::Pull => (Some(BoltRequest::pull(fetch_size, -1)), State::Pulling),
-            FollowUp::Discard => (Some(BoltRequest::discard_all_for(-1)), State::Discarding),
+            FollowUp::Pull => (BoltRequest::pull(fetch_size, -1), State::Pulling),
+            FollowUp::Discard => (BoltRequest::discard_all_for(-1), State::Discarding),
         };
-        let pipelined = follow_up.is_some();
-        let response = match follow_up {
-            Some(follow_up) => {
-                let version = connection.version();
-                let requests = [
-                    request.into_bytes(version).map_err(Retry::no)?,
-                    follow_up.into_bytes(version).map_err(Retry::no)?,
-                ];
-                // A request that was cut off may have reached the server.
-                connection
-                    .send_pipelined(requests)
-                    .await
-                    .map_err(Retry::no)?;
-                connection.recv().await
-            }
-            None => connection.send_recv(request).await,
-        };
-        let success = match response {
+        let version = connection.version();
+        let requests = [
+            request.into_bytes(version).map_err(Retry::no)?,
+            follow_up.into_bytes(version).map_err(Retry::no)?,
+        ];
+        // A request that was cut off may have reached the server.
+        connection
+            .send_pipelined(requests)
+            .await
+            .map_err(Retry::no)?;
+        let success = match connection.recv().await {
             Ok(BoltResponse::Success(success)) => success,
-            Ok(failure @ (BoltResponse::Failure(_) | BoltResponse::Ignore(_))) if pipelined => {
+            Ok(failure @ (BoltResponse::Failure(_) | BoltResponse::Ignore(_))) => {
                 Self::receive_ignored(connection).await;
                 return wrap_error(Ok(failure), "RUN");
             }
@@ -279,8 +274,6 @@ pub(crate) type QueryResult<T> = Result<T, Retry<Error>>;
 
 /// The request that is pipelined right after RUN.
 enum FollowUp {
-    /// Only RUN is sent, the stream requests its records later.
-    None,
     /// PULL with the fetch size, the stream continues by receiving the records.
     Pull,
     /// DISCARD, the stream continues by receiving the summary only.
