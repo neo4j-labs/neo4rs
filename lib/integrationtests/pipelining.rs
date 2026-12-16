@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 const RUN: u8 = 0x10;
 const BEGIN: u8 = 0x11;
 const COMMIT: u8 = 0x12;
+const ROLLBACK: u8 = 0x13;
 const RESET: u8 = 0x0f;
 const DISCARD: u8 = 0x2f;
 const PULL: u8 = 0x3f;
@@ -16,6 +17,7 @@ const SUCCESS_EMPTY: &[u8] = &[0xb1, 0x70, 0xa0];
 const SUCCESS_FIELDS: &[u8] = b"\xb1\x70\xa1\x86fields\x91\x83one";
 const SUCCESS_DONE: &[u8] = b"\xb1\x70\xa1\x84type\x81r";
 const SUCCESS_BOOKMARK: &[u8] = b"\xb1\x70\xa1\x88bookmark\x82bm";
+const SUCCESS_HAS_MORE: &[u8] = b"\xb1\x70\xa1\x88has_more\xc3";
 const RECORD_ONE: &[u8] = &[0xb1, 0x71, 0x91, 0x01];
 /// A RECORD whose single value is a structure with an unknown signature.
 const RECORD_UNDECODABLE: &[u8] = &[0xb1, 0x71, 0x91, 0xb0, 0x01];
@@ -99,6 +101,18 @@ where
     F: FnOnce(TcpStream) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
+    stub_with(|config| config, serve).await
+}
+
+/// [`stub`] with the driver configuration changed by `configure`.
+async fn stub_with<F, Fut>(
+    configure: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+    serve: F,
+) -> (Graph, JoinHandle<()>)
+where
+    F: FnOnce(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -112,9 +126,8 @@ where
         .password("test")
         .max_connections(1)
         .fetch_size(10)
-        .connection_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+        .connection_timeout(Duration::from_secs(5));
+    let config = configure(config).build().unwrap();
     (Graph::connect(config).unwrap(), server)
 }
 
@@ -268,6 +281,146 @@ async fn dropped_stream_is_drained_and_the_connection_reused() {
         let client = tokio::spawn(async move {
             let stream = graph.execute(query("RETURN 1 AS one")).await.unwrap();
             drop(stream);
+            assert_one_row(&graph).await;
+        });
+        server.await.unwrap();
+        client.await.unwrap();
+    })
+    .await;
+}
+
+/// Hands out a clean connection unchecked if it answered less than a minute ago.
+fn skip_clean_resets(config: ConfigBuilder) -> ConfigBuilder {
+    config.liveness_check_timeout(Duration::from_secs(60))
+}
+
+#[tokio::test]
+async fn clean_connection_is_reused_without_reset() {
+    with_watchdog(async {
+        let (graph, server) = stub_with(skip_clean_resets, |mut socket| async move {
+            // Every request below arrives on the same socket with no RESET before it.
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+            expect(&mut socket, RUN).await;
+            expect_pipelined(&mut socket, DISCARD, "DISCARD").await;
+            send(&mut socket, SUCCESS_FIELDS).await;
+            send(&mut socket, SUCCESS_DONE).await;
+            expect(&mut socket, BEGIN).await;
+            send(&mut socket, SUCCESS_EMPTY).await;
+            expect(&mut socket, COMMIT).await;
+            send(&mut socket, SUCCESS_BOOKMARK).await;
+            expect(&mut socket, BEGIN).await;
+            send(&mut socket, SUCCESS_EMPTY).await;
+            expect(&mut socket, ROLLBACK).await;
+            send(&mut socket, SUCCESS_EMPTY).await;
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+        })
+        .await;
+        let client = tokio::spawn(async move {
+            assert_one_row(&graph).await;
+            graph.run(query("CREATE (n)")).await.unwrap();
+            graph.start_txn().await.unwrap().commit().await.unwrap();
+            graph.start_txn().await.unwrap().rollback().await.unwrap();
+            assert_one_row(&graph).await;
+        });
+        server.await.unwrap();
+        client.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finished_stream_is_reused_without_reset() {
+    with_watchdog(async {
+        let (graph, server) = stub_with(skip_clean_resets, |mut socket| async move {
+            run_and_pull(&mut socket).await;
+            send(&mut socket, SUCCESS_FIELDS).await;
+            send(&mut socket, RECORD_ONE).await;
+            send(&mut socket, SUCCESS_HAS_MORE).await;
+            expect(&mut socket, DISCARD).await;
+            send(&mut socket, SUCCESS_DONE).await;
+            // `finish` completed the result on the server: no RESET before the next query.
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+        })
+        .await;
+        let client = tokio::spawn(async move {
+            let stream = graph.execute(query("RETURN 1 AS one")).await.unwrap();
+            stream.finish().await.unwrap();
+            assert_one_row(&graph).await;
+        });
+        server.await.unwrap();
+        client.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_query_resets_the_connection_before_reuse() {
+    with_watchdog(async {
+        let (graph, server) = stub_with(skip_clean_resets, |mut socket| async move {
+            run_and_pull(&mut socket).await;
+            send(&mut socket, FAILURE_SYNTAX).await;
+            send(&mut socket, IGNORED).await;
+            reset(&mut socket).await;
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+        })
+        .await;
+        let client = tokio::spawn(async move {
+            assert!(graph.execute(query("RETURN")).await.is_err());
+            assert_one_row(&graph).await;
+        });
+        server.await.unwrap();
+        client.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stream_left_open_resets_the_connection_before_reuse() {
+    with_watchdog(async {
+        let (graph, server) = stub_with(skip_clean_resets, |mut socket| async move {
+            run_and_pull(&mut socket).await;
+            send(&mut socket, SUCCESS_FIELDS).await;
+            send(&mut socket, RECORD_ONE).await;
+            send(&mut socket, SUCCESS_HAS_MORE).await;
+            // The server still holds the rest of the result.
+            reset(&mut socket).await;
+            run_and_pull(&mut socket).await;
+            one_row(&mut socket).await;
+        })
+        .await;
+        let client = tokio::spawn(async move {
+            let mut stream = graph.execute(query("RETURN 1 AS one")).await.unwrap();
+            stream.next().await.unwrap().unwrap();
+            drop(stream);
+            assert_one_row(&graph).await;
+        });
+        server.await.unwrap();
+        client.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unused_connection_is_reset_after_the_liveness_check_timeout() {
+    with_watchdog(async {
+        let (graph, server) = stub_with(
+            |config| config.liveness_check_timeout(Duration::from_millis(50)),
+            |mut socket| async move {
+                run_and_pull(&mut socket).await;
+                one_row(&mut socket).await;
+                reset(&mut socket).await;
+                run_and_pull(&mut socket).await;
+                one_row(&mut socket).await;
+            },
+        )
+        .await;
+        let client = tokio::spawn(async move {
+            assert_one_row(&graph).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             assert_one_row(&graph).await;
         });
         server.await.unwrap();

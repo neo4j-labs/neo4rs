@@ -40,6 +40,7 @@
 //! * `tcp_keepalive` - OS-level TCP keepalive for dead connection detection (default is Some(60s))
 //! * `idle_timeout` - duration after which idle connections are discarded from the pool (default is None)
 //! * `max_lifetime` - maximum lifetime of a connection before it is discarded from the pool (default is None)
+//! * `liveness_check_timeout` - how long after its last answer a clean pooled connection is reset before it is reused (default is Some(0s): always)
 //!
 //! ```no_run
 //! use neo4rs::*;
