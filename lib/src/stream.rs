@@ -76,6 +76,16 @@ impl DetachedRowStream {
     }
 }
 
+/// A stream dropped before its result is complete leaves the server streaming the result,
+/// so its connection is reset before it is used again.
+impl Drop for DetachedRowStream {
+    fn drop(&mut self) {
+        if !matches!(self.stream.state, State::Complete(_) | State::Finished) {
+            self.connection.mark_for_reset();
+        }
+    }
+}
+
 impl RowStream {
     /// A call to next() will return a row from an internal buffer if the buffer has any entries,
     /// if the buffer is empty and the server has more rows left to consume, then a new batch of rows
@@ -89,7 +99,7 @@ impl RowStream {
             match self.state {
                 State::Ready => self.pull(handle.connection()).await?,
                 State::Pulling | State::Discarding => self.receive(handle.connection()).await?,
-                State::Complete(_) => return Ok(None),
+                State::Complete(_) | State::Finished => return Ok(None),
             }
         }
     }
@@ -304,23 +314,27 @@ impl RowStream {
 
     /// Stop consuming the stream and return a summary, if available.
     /// Stopping the stream will also discard any messages on the server side.
-    pub async fn finish(mut self, mut handle: impl TransactionHandle) -> Result<RunResult> {
+    pub async fn finish(mut self, handle: impl TransactionHandle) -> Result<RunResult> {
+        self.finish_in_place(handle).await
+    }
+
+    /// [`Self::finish`] without consuming the stream: once it succeeds, the stream is finished.
+    async fn finish_in_place(&mut self, mut handle: impl TransactionHandle) -> Result<RunResult> {
         loop {
             self.buffer.clear();
             match self.state {
                 State::Ready => self.discard(handle.connection()).await?,
                 State::Pulling | State::Discarding => self.receive(handle.connection()).await?,
-                State::Complete(_) => break,
+                State::Complete(_) | State::Finished => break,
             }
         }
-        #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
-        match self.state {
+        match std::mem::replace(&mut self.state, State::Finished) {
+            #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
             State::Complete(summary) => Ok(*summary),
-            _ => unreachable!("the loop only ends once the stream is complete"),
+            #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
+            State::Complete(_) => Ok(()),
+            _ => unreachable!("a stream is finished only once"),
         }
-
-        #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
-        Ok(())
     }
 
     /// Turns this RowStream into a [`futures::stream::TryStream`] where
@@ -462,7 +476,7 @@ impl DetachedRowStream {
     /// Stop consuming the stream and return a summary, if available.
     /// Stopping the stream will also discard any messages on the server side.
     pub async fn finish(mut self) -> Result<RunResult> {
-        self.stream.finish(&mut self.connection).await
+        self.stream.finish_in_place(&mut self.connection).await
     }
 
     /// Turns this RowStream into a [`futures::stream::TryStream`] where
@@ -510,4 +524,6 @@ pub(crate) enum State {
     /// A DISCARD is in flight: only its summary is still to be received.
     Discarding,
     Complete(BoxedSummary),
+    /// The result is complete and its summary was handed out by `finish`.
+    Finished,
 }

@@ -200,6 +200,7 @@ mod tests {
             tcp_keepalive: Some(std::time::Duration::from_secs(60)),
             idle_timeout: None,
             max_lifetime: None,
+            liveness_check_timeout: Some(std::time::Duration::ZERO),
         }
     }
 

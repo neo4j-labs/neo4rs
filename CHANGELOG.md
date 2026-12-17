@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) a
 
 ### Added
 
+- `ConfigBuilder::liveness_check_timeout` hands out a clean pooled connection without the `RESET` round trip. A connection is still reset or replaced when it is taken from the pool if its last request failed, if it was returned with replies still in flight or while the server still held part of a result, or if its last answer was received at least this long ago. The default, `Some(Duration::ZERO)`, resets or replaces every pooled connection before it is reused, as before.
 - `ConfigBuilder::response_timeout` bounds each send and read of an established connection, separately from connecting. It defaults to `connection_timeout`.
 - `ConfigBuilder::acquire_timeout` bounds each wait for a connection when every connection of the pool is in use. `Graph::run` and `Graph::execute` retry a wait that runs out like any failure to connect.
 - Expose `tx_metadata` and a `Duration`-based `tx_timeout` when starting explicit transactions
