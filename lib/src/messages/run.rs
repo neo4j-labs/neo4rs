@@ -17,6 +17,11 @@ impl Run {
             extra,
         }
     }
+
+    /// The parameters and the extra map, given back once the message is encoded.
+    pub(crate) fn into_maps(self) -> (BoltMap, BoltMap) {
+        (self.parameters, self.extra)
+    }
 }
 
 #[cfg(test)]
@@ -24,7 +29,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::version::Version;
+    use crate::{messages::BoltRequest, version::Version};
 
     #[test]
     fn should_serialize_run() {
@@ -63,6 +68,22 @@ mod tests {
                 b't',
             ])
         );
+    }
+
+    #[test]
+    fn run_bytes_lends_the_maps_and_gives_them_back() {
+        let mut params: BoltMap = vec![("k".into(), "v".into())].into_iter().collect();
+        let mut extra: BoltMap = vec![("db".into(), "test".into())].into_iter().collect();
+        let (kept_params, kept_extra) = (params.clone(), extra.clone());
+        let owned = BoltRequest::run("query", kept_params.clone(), kept_extra.clone())
+            .into_bytes(Version::V4_1)
+            .unwrap();
+        for _ in 0..2 {
+            let lent =
+                BoltRequest::run_bytes("query", &mut params, &mut extra, Version::V4_1).unwrap();
+            assert_eq!(lent, owned);
+        }
+        assert_eq!((params, extra), (kept_params, kept_extra));
     }
 
     #[test]
