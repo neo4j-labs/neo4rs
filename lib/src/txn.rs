@@ -214,7 +214,15 @@ impl Txn {
         }
     }
 
-    /// Executes a query and returns a [`RowStream`]
+    /// Executes a query and returns a [`RowStream`].
+    ///
+    /// The query runs on the server right away. The request for the first batch of records,
+    /// up to the fetch size, is pipelined with it, and that batch is received before the
+    /// stream is returned, so no response is left in flight for the other streams of the
+    /// transaction. An error in that batch is returned here. If receiving that batch is
+    /// cancelled, or meets a record that cannot be decoded, the transaction cannot continue
+    /// and must be dropped. The stream pulls the batches after it as it is consumed. To run
+    /// a query without reading its records, use [`Txn::run`].
     pub async fn execute(&mut self, q: impl Into<Query>) -> Result<RowStream> {
         let mut query = q.into();
         if let Some(db) = self.db.as_ref() {
