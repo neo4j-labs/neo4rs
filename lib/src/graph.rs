@@ -145,6 +145,36 @@ impl Graph {
             .await
     }
 
+    /// Reserves a connection but sends BEGIN with the first RUN and its PULL or DISCARD.
+    /// Use [`Graph::start_txn`] instead when the server must acknowledge BEGIN immediately.
+    /// An unused transaction returns its connection without sending any transaction messages.
+    /// All pipelined replies use the response timeout.
+    ///
+    /// Acquisition errors surface here, BEGIN errors at the first query. For either, `retry`
+    /// receives the error, the attempt number (from one, shared by both) and the elapsed time,
+    /// so it needs no state of its own and is a plain `fn`. Return a delay to retry or `None`
+    /// to return the error; for no retries pass `|_, _, _| None`. For errors here the elapsed
+    /// time counts from this call. For errors at the first query it counts from when BEGIN was
+    /// first sent, so time holding the reserved connection does not count.
+    ///
+    /// Once BEGIN's success is received, the statement is never sent again. Before that, an
+    /// I/O error or timeout can come after the server ran the statement inside a transaction
+    /// that it then rolled back. Retrying runs it again, so retry such errors only for
+    /// statements without effects outside the database. Two failures are always safe to retry:
+    /// a refused BEGIN, an [`Error::Neo4j`](crate::Error::Neo4j), as the server ignored the
+    /// statement, and any error returned here, as no statement was sent. The same I/O or
+    /// timeout error can come from either step.
+    ///
+    /// If the first query fails before BEGIN succeeds, the transaction cannot continue: later
+    /// queries and [`Txn::commit`] return an error, and [`Txn::rollback`] returns `Ok`, as no
+    /// transaction was left open.
+    pub async fn start_txn_pipelined(
+        &self,
+        retry: fn(&crate::Error, u32, Duration) -> Option<Duration>,
+    ) -> Result<Txn> {
+        Txn::pipelined(&self.config, self.pool.clone(), retry).await
+    }
+
     /// Starts a new transaction on the configured database with the provided options.
     ///
     /// Transactions will not be automatically retried on any failure.
@@ -226,7 +256,6 @@ impl Graph {
         .await
     }
 
-    #[allow(unused_variables)]
     pub(crate) async fn impl_start_txn_on(
         &self,
         db: Option<Database>,
@@ -240,31 +269,16 @@ impl Graph {
             .pool
             .get(Some(operation), db.clone(), imp_user.clone(), bookmarks)
             .await?;
-        #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
-        {
-            Txn::new(
-                db,
-                fetch_size.unwrap_or(self.config.fetch_size),
-                connection,
-                operation,
-                imp_user,
-                bookmarks,
-                config,
-            )
-            .await
-        }
-        #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
-        {
-            Txn::new(
-                db,
-                self.config.fetch_size,
-                connection,
-                operation,
-                imp_user,
-                config,
-            )
-            .await
-        }
+        Txn::new(
+            db,
+            fetch_size.unwrap_or(self.config.fetch_size),
+            connection,
+            operation,
+            imp_user,
+            bookmarks,
+            config,
+        )
+        .await
     }
 
     /// Runs a query on the configured database using a connection from the connection pool,

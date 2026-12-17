@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::cell::{Cell, RefCell};
 
 use crate::config::ImpersonateUser;
@@ -101,10 +102,22 @@ impl Query {
     }
 
     pub(crate) async fn run(self, connection: &mut ManagedConnection) -> Result<RunResult> {
-        let request = BoltRequest::run(&self.query, self.params, self.extra);
-        Self::try_run(request, connection)
+        let run = BoltRequest::run(&self.query, self.params, self.extra)
+            .into_bytes(connection.version())?;
+        Self::try_run(run, connection)
             .await
             .map_err(Retry::into_inner)
+    }
+
+    /// The RUN message of this query for the connection's protocol version. The parameters are
+    /// encoded in place, so a query that may be retried keeps them without a copy.
+    pub(crate) fn run_bytes(&mut self, connection: &ManagedConnection) -> Result<Bytes> {
+        BoltRequest::run_bytes(
+            &self.query,
+            &mut self.params,
+            &mut self.extra,
+            connection.version(),
+        )
     }
 
     pub(crate) fn into_retryable<'a>(
@@ -142,21 +155,21 @@ impl Query {
     }
 
     pub(crate) async fn run_retryable(
-        &self,
+        &mut self,
         connection: &mut ManagedConnection,
     ) -> QueryResult<RunResult> {
-        let request = BoltRequest::run(&self.query, self.params.clone(), self.extra.clone());
-        Self::try_run(request, connection).await
+        let run = self.run_bytes(connection).map_err(Retry::no)?;
+        Self::try_run(run, connection).await
     }
 
     pub(crate) async fn execute_retryable(
-        &self,
+        &mut self,
         fetch_size: usize,
         mut connection: ManagedConnection,
     ) -> QueryResult<DetachedRowStream> {
-        let request = BoltRequest::run(&self.query, self.params.clone(), self.extra.clone());
+        let run = self.run_bytes(&connection).map_err(Retry::no)?;
         // The stream owns the connection, so the first PULL can be pipelined with RUN.
-        Self::try_execute(request, fetch_size, FollowUp::Pull, &mut connection)
+        Self::try_execute(run, fetch_size, FollowUp::Pull, &mut connection)
             .await
             .map(|stream| DetachedRowStream::new(stream, connection))
     }
@@ -166,62 +179,62 @@ impl Query {
         fetch_size: usize,
         connection: &mut ManagedConnection,
     ) -> Result<RowStream> {
-        let run = BoltRequest::run(&self.query, self.params, self.extra);
-        // Other streams of the same transaction share this connection, so a PULL
-        // must not be left in flight: the stream requests its records lazily.
-        Self::try_execute(run, fetch_size, FollowUp::None, connection)
+        let run = BoltRequest::run(&self.query, self.params, self.extra)
+            .into_bytes(connection.version())?;
+        // Other streams of the same transaction share this connection, so the first
+        // batch, pipelined with RUN, is received before the stream is returned: no
+        // response is left in flight. The stream pulls the batches after it lazily.
+        let mut stream = Self::try_execute(run, fetch_size, FollowUp::Pull, connection)
             .await
-            .map_err(Retry::into_inner)
+            .map_err(Retry::into_inner)?;
+        stream.receive(connection).await?;
+        Ok(stream)
     }
 
-    async fn try_run(
-        request: BoltRequest,
-        connection: &mut ManagedConnection,
-    ) -> QueryResult<RunResult> {
+    async fn try_run(run: Bytes, connection: &mut ManagedConnection) -> QueryResult<RunResult> {
         // The result is consumed before this call returns, so DISCARD can be
         // pipelined with RUN even when other streams share the connection.
-        let result = Self::try_execute(request, 4096, FollowUp::Discard, connection).await?;
+        let result =
+            Self::try_execute(run, DISCARD_FETCH_SIZE, FollowUp::Discard, connection).await?;
         // The server has the query: only its refusal says that nothing was done.
         result.finish(connection).await.map_err(retry_if_refused)
     }
 
-    /// Sends RUN and, if a follow-up is given, pipelines it in the same flush.
+    /// Sends RUN and pipelines the follow-up in the same flush.
     ///
     /// Pipelining saves one network round-trip, but leaves the response to the
     /// follow-up in flight: the returned stream must be the only user of the
     /// connection until it has received that response.
-    #[cfg_attr(feature = "unstable-bolt-protocol-impl-v2", allow(deprecated))]
     async fn try_execute(
-        request: BoltRequest,
+        run: Bytes,
         fetch_size: usize,
         follow_up: FollowUp,
         connection: &mut ManagedConnection,
     ) -> QueryResult<RowStream> {
-        let (follow_up, state) = match follow_up {
-            FollowUp::None => (None, State::Ready),
-            FollowUp::Pull => (Some(BoltRequest::pull(fetch_size, -1)), State::Pulling),
-            FollowUp::Discard => (Some(BoltRequest::discard_all_for(-1)), State::Discarding),
+        let next = follow_up
+            .request(fetch_size, connection)
+            .map_err(Retry::no)?;
+        // A request that was cut off may have reached the server.
+        connection
+            .send_pipelined([run, next])
+            .await
+            .map_err(Retry::no)?;
+        Self::receive_run(fetch_size, follow_up, connection).await
+    }
+
+    /// Receives the reply to a RUN sent with `follow_up`, leaving the follow-up's reply in flight.
+    pub(crate) async fn receive_run(
+        fetch_size: usize,
+        follow_up: FollowUp,
+        connection: &mut ManagedConnection,
+    ) -> QueryResult<RowStream> {
+        let state = match follow_up {
+            FollowUp::Pull => State::Pulling,
+            FollowUp::Discard => State::Discarding,
         };
-        let pipelined = follow_up.is_some();
-        let response = match follow_up {
-            Some(follow_up) => {
-                let version = connection.version();
-                let requests = [
-                    request.into_bytes(version).map_err(Retry::no)?,
-                    follow_up.into_bytes(version).map_err(Retry::no)?,
-                ];
-                // A request that was cut off may have reached the server.
-                connection
-                    .send_pipelined(requests)
-                    .await
-                    .map_err(Retry::no)?;
-                connection.recv().await
-            }
-            None => connection.send_recv(request).await,
-        };
-        let success = match response {
+        let success = match connection.recv().await {
             Ok(BoltResponse::Success(success)) => success,
-            Ok(failure @ (BoltResponse::Failure(_) | BoltResponse::Ignore(_))) if pipelined => {
+            Ok(failure @ (BoltResponse::Failure(_) | BoltResponse::Ignore(_))) => {
                 Self::receive_ignored(connection).await;
                 return wrap_error(Ok(failure), "RUN");
             }
@@ -277,14 +290,31 @@ impl std::fmt::Debug for Query {
 
 pub(crate) type QueryResult<T> = Result<T, Retry<Error>>;
 
+/// The fetch size of a stream that receives no records, only DISCARD's summary.
+pub(crate) const DISCARD_FETCH_SIZE: usize = 4096;
+
 /// The request that is pipelined right after RUN.
-enum FollowUp {
-    /// Only RUN is sent, the stream requests its records later.
-    None,
+#[derive(Clone, Copy)]
+pub(crate) enum FollowUp {
     /// PULL with the fetch size, the stream continues by receiving the records.
     Pull,
     /// DISCARD, the stream continues by receiving the summary only.
     Discard,
+}
+
+impl FollowUp {
+    #[cfg_attr(feature = "unstable-bolt-protocol-impl-v2", allow(deprecated))]
+    pub(crate) fn request(
+        self,
+        fetch_size: usize,
+        connection: &ManagedConnection,
+    ) -> Result<Bytes> {
+        match self {
+            FollowUp::Pull => BoltRequest::pull(fetch_size, -1),
+            FollowUp::Discard => BoltRequest::discard_all_for(-1),
+        }
+        .into_bytes(connection.version())
+    }
 }
 
 fn wrap_error<T>(resp: impl IntoError, req: &'static str) -> QueryResult<T> {
@@ -311,22 +341,22 @@ pub(crate) struct RetryableQuery<'a> {
 }
 
 impl RetryableQuery<'_> {
-    pub(crate) async fn retry_run(self) -> (Self, QueryResult<RunResult>) {
+    pub(crate) async fn retry_run(mut self) -> (Self, QueryResult<RunResult>) {
         let result = self.run().await;
         (self, result)
     }
 
-    async fn run(&self) -> QueryResult<RunResult> {
+    async fn run(&mut self) -> QueryResult<RunResult> {
         let mut connection = self.connect().await?;
         self.query.run_retryable(&mut connection).await
     }
 
-    pub(crate) async fn retry_execute(self) -> (Self, QueryResult<DetachedRowStream>) {
+    pub(crate) async fn retry_execute(mut self) -> (Self, QueryResult<DetachedRowStream>) {
         let result = self.execute().await;
         (self, result)
     }
 
-    async fn execute(&self) -> QueryResult<DetachedRowStream> {
+    async fn execute(&mut self) -> QueryResult<DetachedRowStream> {
         debug_assert!(
             self.fetch_size.is_some(),
             "Calling execute requires a fetch_size"

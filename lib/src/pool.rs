@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::auth::ConnectionTLSConfig;
 use crate::{
-    config::Config,
+    config::{Config, DEFAULT_LIVENESS_CHECK_TIMEOUT},
     connection::{Connection, ConnectionInfo},
     errors::{Error, Result},
 };
@@ -73,6 +73,7 @@ pub struct ConnectionManager {
     info: ConnectionInfo,
     backoff: ExponentialBuilder,
     max_lifetime: Option<Duration>,
+    liveness_check_timeout: Option<Duration>,
 }
 
 impl ConnectionManager {
@@ -99,6 +100,7 @@ impl ConnectionManager {
             info,
             backoff,
             max_lifetime: None,
+            liveness_check_timeout: DEFAULT_LIVENESS_CHECK_TIMEOUT,
         })
     }
 
@@ -109,6 +111,11 @@ impl ConnectionManager {
 
     pub(crate) fn with_max_lifetime(mut self, max_lifetime: Option<Duration>) -> Self {
         self.max_lifetime = max_lifetime;
+        self
+    }
+
+    pub(crate) fn with_liveness_check_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.liveness_check_timeout = timeout;
         self
     }
 
@@ -149,6 +156,13 @@ impl Manager for ConnectionManager {
                 "Connection is past its maximum lifetime",
             ));
         }
+        // A clean connection that answered recently is handed out without a round trip.
+        let check_liveness = self
+            .liveness_check_timeout
+            .is_some_and(|timeout| obj.since_last_response() >= timeout);
+        if obj.is_reusable() && !obj.needs_reset() && !check_liveness {
+            return Ok(());
+        }
         // A stream dropped before it was consumed leaves its pipelined PULL in flight.
         // Its responses are drained here, so the connection can be reset and reused.
         // A connection with an interrupted read fails the drain and is discarded.
@@ -177,6 +191,7 @@ pub fn create_pool(config: &Config) -> Result<ConnectionPool> {
         config.tcp_keepalive,
     )?
     .with_max_lifetime(config.max_lifetime)
+    .with_liveness_check_timeout(config.liveness_check_timeout)
     .with_control_timeout(config.acquire_timeout.unwrap_or(config.connection_timeout));
     // Log the parsed host and port, not the URI: a URI can carry credentials.
     info!(

@@ -10,9 +10,13 @@ pub(crate) trait BoltWireFormat: Sized {
 
     fn write_into(&self, version: Version, bytes: &mut BytesMut) -> Result<()>;
 
-    fn into_bytes(self, version: Version) -> Result<Bytes> {
+    fn to_bytes(&self, version: Version) -> Result<Bytes> {
         let mut bytes = BytesMut::new();
         self.write_into(version, &mut bytes)?;
         Ok(bytes.freeze())
+    }
+
+    fn into_bytes(self, version: Version) -> Result<Bytes> {
+        self.to_bytes(version)
     }
 }

@@ -35,11 +35,12 @@
 //! * `max_connections` - maximum size of the connection pool (default is 16)
 //! * `db` - the database to connect to (default is `neo4j`)
 //! * `connection_timeout` - timeout for connecting, login included (default is 30s)
-//! * `response_timeout` - timeout for each send and recv (default is the connection timeout)
-//! * `acquire_timeout` - how long to wait for a connection of the pool, and the limit of BEGIN and ROLLBACK (default is to wait for ever, and the connection timeout)
+//! * `response_timeout` - timeout for each send and recv, including pipelined BEGIN (default is the connection timeout)
+//! * `acquire_timeout` - how long to wait for a pooled connection, and the limit of standalone BEGIN and ROLLBACK (default is to wait for ever, and the connection timeout)
 //! * `tcp_keepalive` - OS-level TCP keepalive for dead connection detection (default is Some(60s))
 //! * `idle_timeout` - duration after which idle connections are discarded from the pool (default is None)
 //! * `max_lifetime` - maximum lifetime of a connection before it is discarded from the pool (default is None)
+//! * `liveness_check_timeout` - how long after its last answer a clean pooled connection is reset before it is reused (default is Some(0s): always)
 //!
 //! ```no_run
 //! use neo4rs::*;
@@ -157,9 +158,10 @@
 //! batch of results, so the query runs on the server right away. The following
 //! batches are fetched when the [`DetachedRowStream`] is consumed with
 //! [`DetachedRowStream::next`].
-//! Within a transaction, [`Txn::execute`] returns a [`RowStream`] that only
-//! runs the query when it is consumed with [`RowStream::next`] for the first
-//! time, because several streams can share the connection of the transaction.
+//! Within a transaction, [`Txn::execute`] does the same, and also receives the
+//! first batch before it returns the stream, because several streams can share the
+//! connection of the transaction. The following batches are fetched when the
+//! [`RowStream`] is consumed with [`RowStream::next`].
 //! The various `run` functions are always executed eagerly and discard the
 //! results.
 //!
@@ -515,7 +517,7 @@ async fn main() {
 //!
 //!
 mod auth;
-#[cfg(all(test, not(feature = "unstable-bolt-protocol-impl-v2")))]
+#[cfg(test)]
 mod begin_tests;
 #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
 pub mod bolt;

@@ -27,7 +27,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject}
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::fmt::{Debug, Display, Formatter};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs::File, io::BufReader, mem, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream},
@@ -57,10 +57,15 @@ pub struct Connection {
     stream: BufStream<ConnectionStream>,
     /// Timeout applied to send and recv operations to prevent hanging on broken connections.
     recv_timeout: Duration,
-    /// Timeout for the messages that do no work on the server: BEGIN and ROLLBACK.
+    /// Timeout for standalone BEGIN and ROLLBACK.
     control_timeout: Duration,
     pending_responses: usize,
     io_in_progress: bool,
+    /// Set when the server may not be ready for a new request: a request failed or was
+    /// ignored, or a result was left open.
+    needs_reset: bool,
+    /// When the last answer to a request was received.
+    last_response: Instant,
     #[allow(unused)]
     #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
     hints: Option<ConnectionsHints>,
@@ -164,6 +169,8 @@ impl Connection {
             control_timeout: recv_timeout,
             pending_responses: 0,
             io_in_progress: false,
+            needs_reset: false,
+            last_response: Instant::now(),
             #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
             hints: None,
         }
@@ -217,7 +224,10 @@ impl Connection {
         #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
         {
             match self.send_recv(BoltRequest::reset()).await? {
-                BoltResponse::Success(_) => Ok(()),
+                BoltResponse::Success(_) => {
+                    self.needs_reset = false;
+                    Ok(())
+                }
                 BoltResponse::Failure(f) => Err(Error::Neo4j(f.into_error())),
                 msg => Err(msg.into_error("RESET")),
             }
@@ -226,7 +236,10 @@ impl Connection {
         #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
         {
             match self.send_recv_as(Reset).await? {
-                Summary::Success(_) => Ok(()),
+                Summary::Success(_) => {
+                    self.needs_reset = false;
+                    Ok(())
+                }
                 Summary::Failure(err) => Err(Error::ConnectionClosed(err)),
                 msg => Err(Error::UnexpectedMessage(format!(
                     "unexpected response for RESET: {:?}",
@@ -315,6 +328,22 @@ impl Connection {
         self.pending_responses == 0 && !self.io_in_progress
     }
 
+    /// Whether the server may not be ready for a new request, so the connection must be
+    /// reset before it is used again.
+    pub(crate) fn needs_reset(&self) -> bool {
+        self.needs_reset
+    }
+
+    /// Marks the connection to be reset before it is used again, for a result that was left open.
+    pub(crate) fn mark_for_reset(&mut self) {
+        self.needs_reset = true;
+    }
+
+    /// How long ago the last answer on this connection was received.
+    pub(crate) fn since_last_response(&self) -> Duration {
+        self.last_response.elapsed()
+    }
+
     /// Receives the responses that are still outstanding for requests already sent,
     /// so that a connection returned to the pool with a request in flight can be
     /// reused. The responses are not decoded, only counted. A read that was
@@ -337,8 +366,11 @@ impl Connection {
             return Err(Error::UnexpectedMessage("unsolicited Bolt response".into()));
         }
         match bytes.get(1).copied() {
-            Some(SUCCESS_SIGNATURE | FAILURE_SIGNATURE | IGNORED_SIGNATURE) => {
-                self.pending_responses -= 1
+            Some(signature @ (SUCCESS_SIGNATURE | FAILURE_SIGNATURE | IGNORED_SIGNATURE)) => {
+                // After a FAILURE, the server ignores every request until it is reset.
+                self.needs_reset |= signature != SUCCESS_SIGNATURE;
+                self.pending_responses -= 1;
+                self.last_response = Instant::now();
             }
             Some(RECORD_SIGNATURE) => {}
             _ => {
@@ -491,7 +523,7 @@ pub(crate) struct PrepareOpts {
     pub(crate) encryption: Option<(TlsConnector, ServerName<'static>)>,
     pub(crate) connection_timeout: Duration,
     pub(crate) response_timeout: Duration,
-    /// BEGIN and ROLLBACK. A server may make BEGIN wait while it changes its indexes.
+    /// Standalone BEGIN and ROLLBACK. A server may make BEGIN wait while it changes its indexes.
     pub(crate) control_timeout: Duration,
     pub(crate) tcp_keepalive: Option<Duration>,
 }
