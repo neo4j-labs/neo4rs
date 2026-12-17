@@ -97,8 +97,8 @@ impl RowStream {
             }
 
             match self.state {
-                State::Ready => self.pull(handle.connection()).await?,
-                State::Pulling | State::Discarding => self.receive(handle.connection()).await?,
+                State::Ready => self.pull(handle.connection()?).await?,
+                State::Pulling | State::Discarding => self.receive(handle.connection()?).await?,
                 State::Complete(_) | State::Finished => return Ok(None),
             }
         }
@@ -323,8 +323,8 @@ impl RowStream {
         loop {
             self.buffer.clear();
             match self.state {
-                State::Ready => self.discard(handle.connection()).await?,
-                State::Pulling | State::Discarding => self.receive(handle.connection()).await?,
+                State::Ready => self.discard(handle.connection()?).await?,
+                State::Pulling | State::Discarding => self.receive(handle.connection()?).await?,
                 State::Complete(_) | State::Finished => break,
             }
         }

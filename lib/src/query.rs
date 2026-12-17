@@ -111,7 +111,7 @@ impl Query {
 
     /// The RUN message of this query for the connection's protocol version. The parameters are
     /// encoded in place, so a query that may be retried keeps them without a copy.
-    fn run_bytes(&mut self, connection: &ManagedConnection) -> Result<Bytes> {
+    pub(crate) fn run_bytes(&mut self, connection: &ManagedConnection) -> Result<Bytes> {
         BoltRequest::run_bytes(
             &self.query,
             &mut self.params,
@@ -194,7 +194,8 @@ impl Query {
     async fn try_run(run: Bytes, connection: &mut ManagedConnection) -> QueryResult<RunResult> {
         // The result is consumed before this call returns, so DISCARD can be
         // pipelined with RUN even when other streams share the connection.
-        let result = Self::try_execute(run, 4096, FollowUp::Discard, connection).await?;
+        let result =
+            Self::try_execute(run, DISCARD_FETCH_SIZE, FollowUp::Discard, connection).await?;
         // The server has the query: only its refusal says that nothing was done.
         result.finish(connection).await.map_err(retry_if_refused)
     }
@@ -204,25 +205,33 @@ impl Query {
     /// Pipelining saves one network round-trip, but leaves the response to the
     /// follow-up in flight: the returned stream must be the only user of the
     /// connection until it has received that response.
-    #[cfg_attr(feature = "unstable-bolt-protocol-impl-v2", allow(deprecated))]
     async fn try_execute(
         run: Bytes,
         fetch_size: usize,
         follow_up: FollowUp,
         connection: &mut ManagedConnection,
     ) -> QueryResult<RowStream> {
-        let (follow_up, state) = match follow_up {
-            FollowUp::Pull => (BoltRequest::pull(fetch_size, -1), State::Pulling),
-            FollowUp::Discard => (BoltRequest::discard_all_for(-1), State::Discarding),
-        };
-        let follow_up = follow_up
-            .into_bytes(connection.version())
+        let next = follow_up
+            .request(fetch_size, connection)
             .map_err(Retry::no)?;
         // A request that was cut off may have reached the server.
         connection
-            .send_pipelined([run, follow_up])
+            .send_pipelined([run, next])
             .await
             .map_err(Retry::no)?;
+        Self::receive_run(fetch_size, follow_up, connection).await
+    }
+
+    /// Receives the reply to a RUN sent with `follow_up`, leaving the follow-up's reply in flight.
+    pub(crate) async fn receive_run(
+        fetch_size: usize,
+        follow_up: FollowUp,
+        connection: &mut ManagedConnection,
+    ) -> QueryResult<RowStream> {
+        let state = match follow_up {
+            FollowUp::Pull => State::Pulling,
+            FollowUp::Discard => State::Discarding,
+        };
         let success = match connection.recv().await {
             Ok(BoltResponse::Success(success)) => success,
             Ok(failure @ (BoltResponse::Failure(_) | BoltResponse::Ignore(_))) => {
@@ -281,12 +290,31 @@ impl std::fmt::Debug for Query {
 
 pub(crate) type QueryResult<T> = Result<T, Retry<Error>>;
 
+/// The fetch size of a stream that receives no records, only DISCARD's summary.
+pub(crate) const DISCARD_FETCH_SIZE: usize = 4096;
+
 /// The request that is pipelined right after RUN.
-enum FollowUp {
+#[derive(Clone, Copy)]
+pub(crate) enum FollowUp {
     /// PULL with the fetch size, the stream continues by receiving the records.
     Pull,
     /// DISCARD, the stream continues by receiving the summary only.
     Discard,
+}
+
+impl FollowUp {
+    #[cfg_attr(feature = "unstable-bolt-protocol-impl-v2", allow(deprecated))]
+    pub(crate) fn request(
+        self,
+        fetch_size: usize,
+        connection: &ManagedConnection,
+    ) -> Result<Bytes> {
+        match self {
+            FollowUp::Pull => BoltRequest::pull(fetch_size, -1),
+            FollowUp::Discard => BoltRequest::discard_all_for(-1),
+        }
+        .into_bytes(connection.version())
+    }
 }
 
 fn wrap_error<T>(resp: impl IntoError, req: &'static str) -> QueryResult<T> {

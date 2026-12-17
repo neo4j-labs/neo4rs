@@ -57,7 +57,7 @@ pub struct Connection {
     stream: BufStream<ConnectionStream>,
     /// Timeout applied to send and recv operations to prevent hanging on broken connections.
     recv_timeout: Duration,
-    /// Timeout for the messages that do no work on the server: BEGIN and ROLLBACK.
+    /// Timeout for standalone BEGIN and ROLLBACK.
     control_timeout: Duration,
     pending_responses: usize,
     io_in_progress: bool,
@@ -523,7 +523,7 @@ pub(crate) struct PrepareOpts {
     pub(crate) encryption: Option<(TlsConnector, ServerName<'static>)>,
     pub(crate) connection_timeout: Duration,
     pub(crate) response_timeout: Duration,
-    /// BEGIN and ROLLBACK. A server may make BEGIN wait while it changes its indexes.
+    /// Standalone BEGIN and ROLLBACK. A server may make BEGIN wait while it changes its indexes.
     pub(crate) control_timeout: Duration,
     pub(crate) tcp_keepalive: Option<Duration>,
 }
